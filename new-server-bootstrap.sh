@@ -21,6 +21,10 @@
 #   anti_macbook_m4 / bb-2077@anti2077-openclaw / everest。
 #   以后要加新钥匙，直接往 KEYS 里加一行，或跑的时候用
 #   --extra-keys-file 指向一个每行一把公钥的文件。
+#
+# 防爆破（2026-11-30 加）：默认就开 fail2ban 防 SSH 爆破——10 分钟内
+# 输错 5 次就封 1 小时，不想开就加 --no-anti-bruteforce。
+# --harden 会再加一层 ufw 限流（22 端口 30 秒内最多 6 个新连接）。
 set -euo pipefail
 
 # ---------------- 可改配置：经常用的公钥，一行一把 ----------------
@@ -38,6 +42,7 @@ EXTRA_KEYS_FILE="${EXTRA_KEYS_FILE:-}"
 DISABLE_PASSWORD_AUTH=0
 ENABLE_TAILSCALE_SSH=1
 HARDEN=0
+ANTIBRUTE=1
 
 usage() {
   cat <<'EOF'
@@ -46,7 +51,9 @@ usage() {
   --hostname NAME          机器在 Tailscale 里显示的名字，如 m-ui-slave-hk
   --extra-keys-file FILE   额外公钥文件，每行一把
   --no-tailscale-ssh       不开 Tailscale SSH（默认开，见下）
-  --harden                 顺手加固：ufw 只放 SSH + 装 fail2ban（不关密码登录）
+  --anti-bruteforce        开防爆破：fail2ban，10 分钟输错 5 次封 1 小时（默认就开）
+  --no-anti-bruteforce     不开防爆破
+  --harden                 顺手加固：ufw 限流 SSH（30 秒 6 个新连接）+ 防爆破（不关密码登录）
   --disable-password-auth  关掉 SSH 密码登录（危险选项：先在新窗口确认密钥能登再用）
   -h, --help               看这个帮助
 EOF
@@ -58,7 +65,9 @@ while [ $# -gt 0 ]; do
     --hostname) TS_HOSTNAME="$2"; shift 2 ;;
     --extra-keys-file) EXTRA_KEYS_FILE="$2"; shift 2 ;;
     --no-tailscale-ssh) ENABLE_TAILSCALE_SSH=0; shift ;;
-    --harden) HARDEN=1; shift ;;
+    --anti-bruteforce) ANTIBRUTE=1; shift ;;
+    --no-anti-bruteforce) ANTIBRUTE=0; shift ;;
+    --harden) HARDEN=1; ANTIBRUTE=1; shift ;;
     --disable-password-auth) DISABLE_PASSWORD_AUTH=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "未知参数: $1" >&2; usage >&2; exit 2 ;;
@@ -140,13 +149,40 @@ else
   echo "✓ Tailscale IP: $(tailscale ip -4 | head -n1)"
 fi
 
-# 5. 可选加固（默认不做，不关密码登录）
-if [ "$HARDEN" = 1 ]; then
-  apt-get install -y -qq ufw fail2ban >/dev/null
-  ufw allow OpenSSH >/dev/null 2>&1 || ufw allow 22/tcp >/dev/null 2>&1
-  ufw --force enable >/dev/null 2>&1 || true
+# 5. 防爆破（默认开）+ 可选加固（默认不做，不关密码登录）
+#    防爆破规则（和你其他服务器一个标准）：10 分钟内输错 5 次，封 1 小时
+if [ "$ANTIBRUTE" = 1 ]; then
+  echo "装 fail2ban 防 SSH 爆破..."
+  export DEBIAN_FRONTEND=noninteractive
+  # unattended-upgrades 可能在脚本中途又占住 dpkg 锁，单次装失败就整个
+  # 脚本退出（2026-11-30 在洛杉矶2上就撞上过），所以这里等锁、重试装
+  for _ in $(seq 1 10); do
+    if apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq fail2ban >/dev/null 2>&1; then break; fi
+    echo "等 dpkg 锁释放再装 fail2ban..."; sleep 30
+  done
+  command -v fail2ban-client >/dev/null 2>&1 || { echo "⚠ fail2ban 装不上（dpkg 锁一直被占），稍后重跑一次脚本即可"; }
+  cat > /etc/fail2ban/jail.local <<'EOF'
+[DEFAULT]
+bantime = 3600
+findtime = 600
+maxretry = 5
+[sshd]
+enabled = true
+port = ssh
+logpath = %(sshd_log)s
+backend = %(sshd_backend)s
+EOF
   systemctl enable --now fail2ban >/dev/null 2>&1 || true
-  echo "✓ ufw + fail2ban 已开"
+  systemctl restart fail2ban >/dev/null 2>&1 || true
+  fail2ban-client status sshd >/dev/null 2>&1 && echo "✓ 防爆破已开：fail2ban sshd，10 分钟 5 次错封 1 小时" || echo "⚠ fail2ban 已装但 sshd jail 没起来，跑 fail2ban-client status sshd 看一眼"
+fi
+
+if [ "$HARDEN" = 1 ]; then
+  apt-get install -y -qq ufw >/dev/null
+  # limit 不是 allow：30 秒内超过 6 个新连接就临时封，比单纯放行多一层防爆破
+  ufw limit 22/tcp >/dev/null 2>&1 || ufw limit OpenSSH >/dev/null 2>&1 || ufw allow 22/tcp >/dev/null 2>&1
+  ufw --force enable >/dev/null 2>&1 || true
+  echo "✓ ufw 已开（22 端口限流）"
 fi
 
 if [ "$DISABLE_PASSWORD_AUTH" = 1 ]; then
