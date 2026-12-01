@@ -25,6 +25,7 @@
 # 防爆破（2026-11-30 加）：默认就开 fail2ban 防 SSH 爆破——10 分钟内
 # 输错 5 次就封 1 小时，不想开就加 --no-anti-bruteforce。
 # --harden 会再加一层 ufw 限流（22 端口 30 秒内最多 6 个新连接）。
+# 还会装 micro 编辑器（2026-12-01 加：你只用 micro，不用 vim）。
 set -euo pipefail
 
 # ---------------- 可改配置：经常用的公钥，一行一把 ----------------
@@ -114,6 +115,24 @@ for u in ubuntu debian admin; do
   if id "$u" >/dev/null 2>&1; then add_keys_to "$(eval echo "~$u")"; fi
 done
 echo "✓ SSH 公钥已写入 /root/.ssh/authorized_keys"
+
+# 1.5 装 micro 编辑器（你只用 micro，不用 vim）
+#      装完把 EDITOR/VISUAL 也指向 micro，crontab -e 这类命令就不会掉进 vim
+if ! command -v micro >/dev/null 2>&1; then
+  echo "装 micro 编辑器..."
+  export DEBIAN_FRONTEND=noninteractive
+  for _ in $(seq 1 10); do
+    if apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq micro >/dev/null 2>&1; then break; fi
+    echo "等 dpkg 锁释放再装 micro..."; sleep 30
+  done
+fi
+if command -v micro >/dev/null 2>&1; then
+  echo "✓ micro 已装: $(micro --version 2>/dev/null | head -n1)"
+  grep -qxF 'export EDITOR=micro VISUAL=micro' /root/.profile 2>/dev/null || echo 'export EDITOR=micro VISUAL=micro' >> /root/.profile
+  update-alternatives --set editor /usr/bin/micro >/dev/null 2>&1 || true
+else
+  echo "⚠ micro 装不上（dpkg 锁一直被占或源里没有），稍后重跑一次脚本即可"
+fi
 
 # 2. 改主机名（可选）
 if [ -n "$TS_HOSTNAME" ]; then
