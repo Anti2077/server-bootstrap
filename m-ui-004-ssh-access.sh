@@ -1,43 +1,44 @@
 #!/usr/bin/env bash
-# 来源：用户2026-12-07授权，为004安装两把用户公钥及Zephyr专用公钥。
-# 只建立SSH接管入口。保留现有密钥，不修改SSH配置、密码、网络或防火墙。
+# Authorized by the user on 2026-12-07: two user keys and the Zephyr key for node 004.
+# SSH access only. Preserve existing keys; do not change SSH, passwords, network or firewall.
 set +x
 set +v
 set -euo pipefail
+export LC_ALL=C
 umask 077
 
-die() { printf '未完成：%s\n' "$1" >&2; exit 1; }
+die() { printf 'ERROR: %s\n' "$1" >&2; exit 1; }
 SSH_USER=root
 if [[ ${1:-} == --ssh-user && $# == 2 ]]; then
   SSH_USER=$2
 elif [[ $# != 0 ]]; then
-  die '用法：sudo bash m-ui-004接管.sh [--ssh-user 现有用户名]'
+  die 'Usage: sudo bash m-ui-004-ssh-access.sh [--ssh-user existing_username]'
 fi
-[[ $EUID == 0 ]] || die '请以root运行，或使用sudo bash执行。'
-[[ $SSH_USER =~ ^[a-z_][a-z0-9_-]*[$]?$ ]] || die '用户名格式错误。'
+[[ $EUID == 0 ]] || die 'Run as root or with sudo bash.'
+[[ $SSH_USER =~ ^[a-z_][a-z0-9_-]*[$]?$ ]] || die 'Invalid username.'
 for cmd in python3 ssh-keygen getent; do
-  command -v "$cmd" >/dev/null || die "缺少$cmd，请先安装后重跑。"
+  command -v "$cmd" >/dev/null || die "Missing command: $cmd. Install it and rerun."
 done
-getent passwd "$SSH_USER" >/dev/null || die '指定的SSH用户不存在。'
+getent passwd "$SSH_USER" >/dev/null || die 'The specified SSH user does not exist.'
 SSHD_BIN=$(command -v sshd || true)
 [[ -n $SSHD_BIN ]] || SSHD_BIN=/usr/sbin/sshd
-[[ -x $SSHD_BIN ]] || die '未找到OpenSSH服务端。'
-"$SSHD_BIN" -t || die '现有SSH配置无效；未修改授权密钥。'
+[[ -x $SSHD_BIN ]] || die 'OpenSSH server was not found.'
+"$SSHD_BIN" -t || die 'Existing SSH configuration is invalid; authorized keys were not modified.'
 SOURCE_ADDR=127.0.0.1
 if [[ -n ${SSH_CONNECTION:-} ]]; then
   read -r SOURCE_ADDR _ _ _ <<< "$SSH_CONNECTION"
 fi
 EFFECTIVE=$("$SSHD_BIN" -T -C "user=$SSH_USER,host=$(hostname),addr=$SOURCE_ADDR")
-[[ $(awk '$1=="pubkeyauthentication" {print $2}' <<< "$EFFECTIVE") == yes ]] || die '当前配置未允许公钥登录，需先单独检查。'
+[[ $(awk '$1=="pubkeyauthentication" {print $2}' <<< "$EFFECTIVE") == yes ]] || die 'Public key authentication is disabled; inspect SSH configuration first.'
 ROOT_POLICY=$(awk '$1=="permitrootlogin" {print $2}' <<< "$EFFECTIVE")
 if [[ $SSH_USER == root ]]; then
   case "$ROOT_POLICY" in
     yes|prohibit-password|without-password) ;;
-    *) die '当前配置未允许root普通公钥登录；请指定现有SSH用户。' ;;
+    *) die 'Ordinary root public key login is disabled; specify an existing SSH user.' ;;
   esac
 fi
 
-# 确认默认授权文件确实是当前SSH配置的读取位置，再追加密钥。
+# Verify that SSH reads the default authorized_keys before appending keys.
 python3 - "$SSH_USER" "$EFFECTIVE" <<'PY'
 import datetime, os, pathlib, pwd, shlex, shutil, subprocess, sys, tempfile
 user = pwd.getpwnam(sys.argv[1])
@@ -51,11 +52,11 @@ for raw in shlex.split(config.get('authorizedkeysfile', '')):
     p = pathlib.Path(expanded)
     paths.append(p if p.is_absolute() else home / p)
 if target not in paths:
-    raise SystemExit('未完成：SSH不读取默认authorized_keys；未自动改动。')
+    raise SystemExit('ERROR: SSH does not read the default authorized_keys; no changes made.')
 if directory.is_symlink() or target.is_symlink():
-    raise SystemExit('未完成：SSH目录或授权文件是符号链接；未自动改动。')
+    raise SystemExit('ERROR: SSH directory or authorized_keys is a symlink; no changes made.')
 if not home.is_dir():
-    raise SystemExit('未完成：用户主目录不存在。')
+    raise SystemExit('ERROR: User home directory does not exist.')
 keys = '''ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAKaTPDq09mQC0aXZ/XxwigX18FrAa3AXJVOBqOVqar5 anti_macbook_m4
 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG4fxSdD8r7nqSLp+X9CfNi4mXPHJkElO3DCerp/LKJA everest
 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIO6U8GcFXPwMsllZr3Wkgg2NX5hOCbxwFtKRQ2NHjOk+ zephyr-m-ui-004-20261207
@@ -72,7 +73,7 @@ for line in old.decode().splitlines():
     try:
         fields = shlex.split(line)
     except ValueError:
-        raise SystemExit('未完成：原授权文件格式不明；未修改。')
+        raise SystemExit('ERROR: Existing authorized_keys format is invalid; no changes made.')
     for i in range(len(fields) - 1):
         if fields[i].startswith(('ssh-', 'ecdsa-', 'sk-')):
             seen.add((fields[i], fields[i + 1]))
@@ -87,7 +88,7 @@ if target.exists():
     backup = target.with_name('authorized_keys.before-zephyr-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ'))
     shutil.copy2(target, backup)
     os.chmod(backup, 0o600)
-    print('原密钥备份：' + str(backup))
+    print('AUTHORIZED_KEYS_BACKUP=' + str(backup))
 os.chown(directory, user.pw_uid, user.pw_gid)
 os.chmod(directory, 0o700)
 with target.open('ab') as output:
@@ -95,14 +96,14 @@ with target.open('ab') as output:
         output.write((b'\n' if old and not old.endswith(b'\n') else b'') + ('\n'.join(added) + '\n').encode())
 os.chown(target, user.pw_uid, user.pw_gid)
 os.chmod(target, 0o600)
-print('本次新增公钥数量：' + str(len(added)) + '（预期共保留三把指定公钥）')
+print('ADDED_KEY_COUNT=' + str(len(added)) + ' (three specified keys must be present)')
 PY
 "$SSHD_BIN" -t
-printf '\n%s\n' '=== 请把以下接管核对信息发回；不包含密码或私钥 ==='
-printf 'SSH用户：%s\n' "$SSH_USER"
-printf 'SSH配置端口：%s\n' "$(awk '$1=="port" {print $2}' <<< "$EFFECTIVE" | paste -sd, -)"
-printf '主机名：%s\n' "$(hostname)"
-printf '%s\n' '服务器ED25519主机公钥指纹：'
+printf '\n%s\n' '=== SEND BACK THIS VERIFICATION OUTPUT; NO PASSWORDS OR PRIVATE KEYS ==='
+printf 'SSH_USER=%s\n' "$SSH_USER"
+printf 'SSH_CONFIG_PORTS=%s\n' "$(awk '$1=="port" {print $2}' <<< "$EFFECTIVE" | paste -sd, -)"
+printf 'HOSTNAME=%s\n' "$(hostname)"
+printf '%s\n' 'SERVER_ED25519_HOST_KEY_FINGERPRINT:'
 HOST_KEY_FOUND=0
 while IFS= read -r keypath; do
   if [[ -f ${keypath}.pub ]] && [[ $(head -c 11 "${keypath}.pub") == ssh-ed25519 ]]; then
@@ -110,6 +111,6 @@ while IFS= read -r keypath; do
     HOST_KEY_FOUND=1
   fi
 done < <(awk '$1=="hostkey" {print $2}' <<< "$EFFECTIVE")
-[[ $HOST_KEY_FOUND == 1 ]] || die '公钥已追加，但未找到ED25519主机指纹；请保留连接等待核查。'
-printf '%s\n' '公钥已写入；尚未验证Zephyr能登录。请保留当前连接，直到独立密钥登录验证成功。'
-printf '%s\n' '接下来由Zephyr登录后继续Tailscale、m-ui、自签证书及防爆破配置。'
+[[ $HOST_KEY_FOUND == 1 ]] || die 'Keys appended, but ED25519 host fingerprint was not found. Keep this connection open.'
+printf '%s\n' 'KEYS_WRITTEN: Zephyr login has NOT been verified. Keep this connection open until a separate key login succeeds.'
+printf '%s\n' 'NEXT: Zephyr will verify SSH login, then configure Tailscale, m-ui, self-signed TLS and brute-force protection.'
